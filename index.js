@@ -544,7 +544,9 @@
         state.buildInfo = parseBuildInfo(main);
 
         await sleep(250);
-        state.troops = parseTroops(await fetchDoc('place', snap.id), snap.units);
+        const place = await fetchDoc('place', snap.id);
+        state.troops = parseTroops(place, snap.units);
+        state.scavAvailable = !!place.querySelector('a[href*="mode=scavenge"]');
 
         for (const b of Config.trainBuildings) {
           if (!(snap.levels[b] > 0)) { state.train[b] = null; continue; } // non construit
@@ -735,10 +737,11 @@
     const renderAll = () => {
       const tab = (mode, label) => '<button data-action="mode" data-mode="' + mode + '" class="' + (state.mode === mode ? 'active' : '') + '">' + label + '</button>';
       const pending = state.pending ? '<div class="box">⏳ Action en attente de la prochaine page du jeu…</div>' : '';
-      const content = state.mode === 'troops' ? renderTroops() : state.mode === 'smith' ? renderSmith() : renderBuildings();
+      const content = state.mode === 'troops' ? renderTroops() : state.mode === 'smith' ? renderSmith()
+        : state.mode === 'scavenge' && state.snap ? renderScavenge() : renderBuildings();
       $('app').innerHTML = renderHeader() + renderStatus() + pending +
         '<div style="margin-top:8px"><b>Que veux-tu gérer ?</b><br>' +
-        tab('buildings', 'Bâtiments') + ' ' + tab('troops', 'Troupes') + ' ' + tab('smith', 'Forge') +
+        tab('buildings', 'Bâtiments') + ' ' + tab('troops', 'Troupes') + ' ' + tab('smith', 'Forge') + (state.scavAvailable ? ' ' + tab('scavenge', 'Collecte') : '') +
         ' <button data-action="next" title="Bâtiments → Troupes → Forge → village suivant">Suivant ▶</button></div>' +
         content;
     };
@@ -770,6 +773,13 @@
       const gd = getGD();
       if (!p || !gd) return;
       state.pending = null;
+      if (p.type === 'scavenge') {
+        setTimeout(() => {
+          if (onScavengePage() && state.snap && state.snap.id === p.village) { prepareScavenge(); renderAll(); }
+          else log('Page de collecte non détectée.');
+        }, 500);
+        return;
+      }
       const w = getGame();
       const onVillage = parseInt(gd.village.id, 10) === p.village;
 
@@ -865,6 +875,140 @@
       renderAll();
     };
 
+    /* ---------- COLLECTE ---------- */
+    // Poids par collecte (petite, moyenne, grosse, massive)
+    const SCAV_WEIGHTS = [15, 6, 3, 2];
+    const SCAV_NAMES = ['Petite', 'Moyenne', 'Grosse', 'Massive'];
+    const SCAV_UNITS = ['spear', 'sword', 'axe', 'archer', 'light', 'marcher', 'heavy'];
+    const scavStart = {};   // troupes présentes au début de la tournée, par village
+    const scavMemory = {};  // réglages par village : '' = tout, sinon total à diviser
+    let scavLast = '';
+
+    const scavKey = () => 'bhScav_' + state.snap.id;
+    const getScavCfg = () => {
+      const k = scavKey();
+      if (!scavMemory[k]) {
+        const cfg = {};
+        SCAV_UNITS.forEach((u) => { cfg[u] = u === 'spear' || u === 'sword' ? '' : '0'; });
+        try { Object.assign(cfg, JSON.parse(localStorage.getItem(k) || '{}')); } catch (e) { /* rien */ }
+        scavMemory[k] = cfg;
+      }
+      return scavMemory[k];
+    };
+
+    const onScavengePage = () => {
+      const w = getGame();
+      return !!(w && w.document.querySelector('.scavenge-option'));
+    };
+
+    // Lit la page de collecte en direct
+    // À VÉRIFIER avec l'inspecteur si rien n'est détecté.
+    const readScavenge = () => {
+      const d = getGame().document;
+      const troops = {};
+      SCAV_UNITS.forEach((u) => {
+        const el = d.querySelector('.units-entry-all[data-unit="' + u + '"]');
+        troops[u] = el ? digits(el.textContent) || 0 : 0;
+      });
+      const free = [];
+      d.querySelectorAll('.scavenge-option').forEach((opt, i) => {
+        const btn = opt.querySelector('.free_send_button');
+        if (btn && btn.getClientRects().length > 0) free.push({ index: i, button: btn });
+      });
+      return { troops: troops, free: free, running: !!d.querySelector('.scavenge-option .return-countdown') };
+    };
+
+    // Répartit le total voulu (moins ce qui est déjà parti) entre les collectes libres
+    const planScavenge = (data) => {
+      const cfg = getScavCfg();
+      const id = state.snap.id;
+      if (!data.running || !scavStart[id]) scavStart[id] = Object.assign({}, data.troops);
+      const total = data.free.reduce((a, f) => a + SCAV_WEIGHTS[f.index], 0);
+      const plan = data.free.map((f) => ({ index: f.index, button: f.button, units: {} }));
+      SCAV_UNITS.forEach((u) => {
+        const sent = Math.max(0, scavStart[id][u] - data.troops[u]);
+        const amount = cfg[u] === '' ? data.troops[u]
+          : Math.min(data.troops[u], Math.max(0, Number(cfg[u]) - sent));
+        const exact = data.free.map((f) => amount * SCAV_WEIGHTS[f.index] / total);
+        const qty = exact.map(Math.floor);
+        let rest = amount - qty.reduce((a, b) => a + b, 0);
+        exact.map((x, i) => i).sort((a, b) => (exact[b] - qty[b]) - (exact[a] - qty[a]))
+          .forEach((i) => { if (rest > 0) { qty[i]++; rest--; } });
+        plan.forEach((p, i) => { p.units[u] = qty[i]; });
+      });
+      return plan;
+    };
+
+    // Remplit les champs du jeu pour la prochaine collecte libre
+    const prepareScavenge = () => {
+      const s = state.snap;
+      if (!s) return;
+      if (!onScavengePage()) {
+        state.pending = { type: 'scavenge', village: s.id };
+        log('Ouverture de la collecte…');
+        navigate('place&mode=scavenge', s.id);
+        renderAll();
+        return;
+      }
+      const w = getGame();
+      const next = planScavenge(readScavenge())[0];
+      if (!next) { log('Aucune collecte libre.'); return; }
+      const pop = SCAV_UNITS.reduce((a, u) => a + next.units[u] * Config.unitPop[u], 0);
+      if (pop < 10) { log('Pas assez de troupes (minimum 10 de population par collecte).'); return; }
+
+      SCAV_UNITS.forEach((u) => {
+        const input = w.document.querySelector('input.unitsInput[name="' + u + '"]');
+        if (!input) return;
+        input.value = next.units[u] ? String(next.units[u]) : '';
+        if (w.jQuery) w.jQuery(input).trigger('keyup').trigger('change');
+        else ['input', 'keyup', 'change'].forEach((t) => input.dispatchEvent(new w.Event(t, { bubbles: true })));
+      });
+      w.document.querySelectorAll('.free_send_button').forEach((b) => { b.style.outline = ''; });
+      next.button.style.outline = '3px solid red';
+      log(SCAV_NAMES[next.index] + ' collecte prête : clique sur le bouton encadré dans le jeu.');
+    };
+
+    const scavPlanHtml = () => {
+      if (!onScavengePage()) return '<div>Clique sur « Préparer » pour ouvrir la collecte.</div>';
+      const plan = planScavenge(readScavenge());
+      if (!plan.length) return '<div>Aucune collecte libre.</div>';
+      return '<table>' + plan.map((p) =>
+        '<tr><td><b>' + SCAV_NAMES[p.index] + '</b></td><td>' +
+        (SCAV_UNITS.filter((u) => p.units[u]).map((u) => p.units[u] + ' ' + esc(uLabel(u))).join(', ') || 'rien') +
+        '</td></tr>').join('') + '</table>';
+    };
+
+    const renderScavenge = () => {
+      const cfg = getScavCfg();
+      const fields = SCAV_UNITS.filter((u) => state.snap.units.indexOf(u) !== -1).map((u) =>
+        '<tr><td>' + esc(uLabel(u)) + '</td><td><input type="number" min="0" style="width:80px" placeholder="tout" data-scav="' +
+        u + '" value="' + esc(cfg[u]) + '"></td></tr>').join('');
+      return '<div class="box"><b>Total à diviser</b> (vide = tout, 0 = aucune)<table>' + fields + '</table></div>' +
+        '<div class="box"><div id="scavPlan">' + scavPlanHtml() + '</div>' +
+        '<button data-action="scavPrepare">Préparer la prochaine collecte</button></div>';
+    };
+
+    // Enregistre la saisie et met à jour la répartition
+    document.addEventListener('input', (e) => {
+      const u = e.target.getAttribute && e.target.getAttribute('data-scav');
+      if (!u || !state.snap) return;
+      const cfg = getScavCfg();
+      cfg[u] = e.target.value === '' ? '' : String(Math.max(0, parseInt(e.target.value, 10) || 0));
+      try { localStorage.setItem(scavKey(), JSON.stringify(cfg)); } catch (err) { /* rien */ }
+      if ($('scavPlan')) $('scavPlan').innerHTML = scavPlanHtml();
+    });
+
+    // Met l'onglet à jour après chaque lancement
+    if (window.__bhScavTimer) clearInterval(window.__bhScavTimer);
+    window.__bhScavTimer = setInterval(() => {
+      if (state.mode !== 'scavenge' || !state.snap || !getGame()) return;
+      try {
+        const d = onScavengePage() ? readScavenge() : null;
+        const sig = d ? JSON.stringify([d.troops, d.free.map((f) => f.index)]) : '';
+        if (sig !== scavLast) { scavLast = sig; renderAll(); }
+      } catch (e) { /* page en cours de chargement */ }
+    }, 1000);
+
     /* ---------- clics et boucle principale ---------- */
     document.addEventListener('click', (e) => {
       const t = e.target.closest ? e.target.closest('[data-action]') : null;
@@ -878,6 +1022,7 @@
       else if (a === 'recruit') startRecruit(t.getAttribute('data-unit'), parseInt(t.getAttribute('data-qty'), 10) || 0);
       else if (a === 'research') startResearch(t.getAttribute('data-unit'));
       else if (a === 'next') nextStep();
+      else if (a === 'scavPrepare') prepareScavenge();
     });
     document.addEventListener('change', (e) => {
       if (e.target && e.target.id === 'villageSelect') switchVillage(parseInt(e.target.value, 10));
