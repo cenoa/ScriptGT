@@ -965,7 +965,26 @@
       });
       w.document.querySelectorAll('.free_send_button').forEach((b) => { b.style.outline = ''; });
       next.button.style.outline = '3px solid red';
-      log(SCAV_NAMES[next.index] + ' collecte prête : clique sur le bouton encadré dans le jeu.');
+      log(SCAV_NAMES[next.index] + ' collecte prête.');
+      return next;
+    };
+
+    // Un clic = une collecte : remplit les champs puis clique sur "Lancer" dans le jeu
+    let scavSending = false;
+    const sendScavenge = () => {
+      if (scavSending) return;
+      const next = prepareScavenge();
+      if (!next) return;
+      scavSending = true;
+      setTimeout(() => {
+        if (next.button.isConnected && state.snap && getGD() && parseInt(getGD().village.id, 10) === state.snap.id) {
+          next.button.click();
+          log(SCAV_NAMES[next.index] + ' collecte lancée.');
+        } else {
+          log('Lancement annulé : la page a changé.');
+        }
+        setTimeout(() => { scavSending = false; renderAll(); }, 1200);
+      }, 300);
     };
 
     const scavPlanHtml = () => {
@@ -985,7 +1004,8 @@
         u + '" value="' + esc(cfg[u]) + '"></td></tr>').join('');
       return '<div class="box"><b>Total à diviser</b> (vide = tout, 0 = aucune)<table>' + fields + '</table></div>' +
         '<div class="box"><div id="scavPlan">' + scavPlanHtml() + '</div>' +
-        '<button data-action="scavPrepare">Préparer la prochaine collecte</button></div>';
+        '<button data-action="scavPrepare">Préparer la prochaine collecte</button> ' +
+        '<button data-action="scavSend">Lancer la prochaine collecte</button></div>';
     };
 
     // Enregistre la saisie et met à jour la répartition
@@ -1023,6 +1043,7 @@
       else if (a === 'research') startResearch(t.getAttribute('data-unit'));
       else if (a === 'next') nextStep();
       else if (a === 'scavPrepare') prepareScavenge();
+      else if (a === 'scavSend') sendScavenge();
     });
     document.addEventListener('change', (e) => {
       if (e.target && e.target.id === 'villageSelect') switchVillage(parseInt(e.target.value, 10));
